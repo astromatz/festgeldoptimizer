@@ -120,9 +120,169 @@ function dynamicOptimize(capital, rates, years, taxFree) {
   return best;
 }
 
-function calcBreakEvens(rates) {
+// ============================================================
+// LIQUIDITÄTS-OPTIMIERTE TREPPE
+// Findet die beste asymmetrische 3-Tranchen-Sequenz mit jährlichen Auszahlungen
+// ============================================================
+
+function calcTrancheSequence(capital, rates, years, taxFree, sequence) {
+  // sequence: [{start, dur}, ...] – eine Tranche mit Startjahr + Laufzeit-Kette
+  let current = capital;
+  let totalTaxFreeUsed = 0;
+  const yearlyValues = new Array(years + 1).fill(null);
+  yearlyValues[0] = capital;
+  let t = 0;
+  const periods = [];
+
+  for (const dur of sequence) {
+    if (t >= years) break;
+    const actualDur = Math.min(dur, years - t);
+    const rate = lookupRate(rates, actualDur);
+    const interest = current * rate * actualDur;
+    const taxFreeAvail = Math.max(0, taxFree - totalTaxFreeUsed);
+    const { tax, taxFreeUsed } = calcTax(interest, taxFreeAvail);
+    totalTaxFreeUsed += taxFreeUsed;
+    const netInterest = interest - tax;
+    current += netInterest;
+    periods.push({ start: t, end: t + actualDur, capital: current - netInterest, netInterest, rate, dur: actualDur });
+    const prev = current - netInterest;
+    for (let y = t + 1; y <= t + actualDur && y <= years; y++) {
+      yearlyValues[y] = prev + (netInterest / actualDur) * (y - t);
+    }
+    t += actualDur;
+  }
+  // fill any remaining
+  for (let y = 0; y <= years; y++) {
+    if (yearlyValues[y] === null) yearlyValues[y] = yearlyValues[y - 1] || capital;
+  }
+  return { endValue: current, yearlyValues, periods };
+}
+
+function liquidityOptimize(capital, rates, years, taxFree) {
+  // Build all sequences of durations that sum to `years` using steps 1-6
+  // For 3 tranches: tranche i starts at year (i) so we need sequences where
+  // tranche A ends at year 1 or 2 or 3..., tranche B one year later, etc.
+  // Goal: at least one tranche matures every year from year 1 to years
+  // Approach: enumerate all 3-tranche splits where each tranche gets sequences
+  // summing to `years`, and together they cover every year 1..years
+
+  const steps = [1, 2, 3, 4, 5, 6];
+  const numTranches = 3;
+
+  // Build all sequences of length summing to `years` from steps
+  function buildSequences(remaining, maxLen) {
+    if (remaining === 0) return [[]];
+    if (maxLen === 0) return [];
+    const result = [];
+    for (const s of steps) {
+      if (s <= remaining) {
+        for (const rest of buildSequences(remaining - s, maxLen - 1)) {
+          result.push([s, ...rest]);
+        }
+      }
+    }
+    return result;
+  }
+
+  const allSeqs = buildSequences(years, Math.ceil(years));
+
+  // For each sequence, compute the set of maturity years
+  function maturityYears(seq) {
+    const maturities = new Set();
+    let t = 0;
+    for (const d of seq) { t += d; maturities.add(t); }
+    return maturities;
+  }
+
+  // Find best combination of 3 sequences that together cover every year 1..years
+  let best = null;
+  let bestLabel = "";
+
+  // For performance: prefilter sequences that have at least one maturity <= 3
+  const earlySeqs = allSeqs.filter(s => {
+    const m = maturityYears(s);
+    return [...m].some(y => y <= Math.ceil(years / numTranches) + 1);
+  });
+
+  const seqsToTry = earlySeqs.length > 0 ? earlySeqs : allSeqs;
+  // Cap for performance
+  const cap = Math.min(seqsToTry.length, 40);
+
+  for (let i = 0; i < Math.min(seqsToTry.length, cap); i++) {
+    for (let j = 0; j < Math.min(seqsToTry.length, cap); j++) {
+      for (let k = 0; k < Math.min(seqsToTry.length, cap); k++) {
+        const seqA = seqsToTry[i];
+        const seqB = seqsToTry[j];
+        const seqC = seqsToTry[k];
+
+        // Check coverage: union of maturities must include every year 1..years
+        const mA = maturityYears(seqA);
+        const mB = maturityYears(seqB);
+        const mC = maturityYears(seqC);
+        const allMaturities = new Set([...mA, ...mB, ...mC]);
+        let covered = true;
+        for (let y = 1; y <= years; y++) {
+          if (!allMaturities.has(y)) { covered = false; break; }
+        }
+        if (!covered) continue;
+
+        // Calculate combined endValue
+        const share = capital / numTranches;
+        const tfShare = taxFree / numTranches;
+        const rA = calcTrancheSequence(share, rates, years, tfShare, seqA);
+        const rB = calcTrancheSequence(share, rates, years, tfShare, seqB);
+        const rC = calcTrancheSequence(share, rates, years, tfShare, seqC);
+        const endValue = rA.endValue + rB.endValue + rC.endValue;
+        const yearlyValues = rA.yearlyValues.map((v, idx) =>
+          v + (rB.yearlyValues[idx] || 0) + (rC.yearlyValues[idx] || 0)
+        );
+
+        if (!best || endValue > best.endValue) {
+          best = { endValue, yearlyValues, periods: [], seqA, seqB, seqC, maturities: allMaturities };
+          bestLabel = `Treppe ${seqA.join("-")} / ${seqB.join("-")} / ${seqC.join("-")}`;
+        }
+      }
+    }
+  }
+
+  if (!best) {
+    // Fallback to equal ladder
+    return { ...ladderStrategy(capital, rates, years, taxFree, [1, 2, 3]), label: "1-2-3J Treppe (Fallback)", seqA: [1,2,3], seqB: [2,1,3], seqC: [3,3] };
+  }
+  best.label = bestLabel;
+  return best;
+}
+
+// ============================================================
+// FREIE STÜCKELUNG – berechnet vom Nutzer definierte Tranchen
+// ============================================================
+
+function calcCustomStrategy(tranches, rates, years, taxFree) {
+  // tranches: [{amount, sequence: [dur1, dur2, ...]}, ...]
+  const totalCapital = tranches.reduce((s, t) => s + t.amount, 0);
+  if (totalCapital === 0) return null;
+  const tfShare = (t) => (t.amount / totalCapital) * taxFree;
+
+  let totalEnd = 0;
+  const allYearly = new Array(years + 1).fill(0);
+  const allPeriods = [];
+
+  for (const tranche of tranches) {
+    if (!tranche.amount || !tranche.sequence || tranche.sequence.length === 0) continue;
+    const res = calcTrancheSequence(tranche.amount, rates, years, tfShare(tranche), tranche.sequence);
+    totalEnd += res.endValue;
+    res.yearlyValues.forEach((v, i) => { allYearly[i] += v; });
+    allPeriods.push(...res.periods.map(p => ({ ...p, tranche: tranche.label })));
+  }
+
+  const profit = totalEnd - totalCapital;
+  const returnPct = totalCapital > 0 ? (profit / totalCapital) * 100 : 0;
+  return { endValue: totalEnd, yearlyValues: allYearly, periods: allPeriods, profit, returnPct, capital: totalCapital };
+}
+
+function calcBreakEvens(rates, years) {
   const breakEvens = [];
-  const durations = Object.keys(rates).map(Number).filter(d => d > 1).sort((a, b) => a - b);
+  const durations = Object.keys(rates).map(Number).filter(d => d > 1 && d <= years).sort((a, b) => a - b);
   for (const dur of durations) {
     const shorter = dur - 1;
     const rateLong = lookupRate(rates, dur);
@@ -162,7 +322,11 @@ function runAllStrategies(capital, rates, years, taxFree, inflation) {
   const s5 = dynamicOptimize(capital, rates, years, taxFree);
   s5.name = s5.label || "Optimum"; s5.id = "s5"; s5.color = "#4ade80";
 
-  const strategies = [s1, s2, s3, s4, s5];
+  const s6raw = liquidityOptimize(capital, rates, years, taxFree);
+  const s6 = { ...s6raw };
+  s6.name = "Liquiditäts-Optimum"; s6.id = "s6"; s6.color = "#fbbf24";
+
+  const strategies = [s1, s2, s3, s4, s5, s6];
   strategies.forEach(s => {
     s.realEndValue = inflAdj(s.endValue);
     s.profit = s.endValue - capital;
@@ -173,7 +337,7 @@ function runAllStrategies(capital, rates, years, taxFree, inflation) {
   const best = strategies.reduce((a, b) => a.endValue > b.endValue ? a : b);
   best.isBest = true;
 
-  return { strategies, best, breakEvens: calcBreakEvens(rates) };
+  return { strategies, best, breakEvens: calcBreakEvens(rates, years) };
 }
 
 // ============================================================
@@ -603,6 +767,12 @@ export default function FestgeldOptimizer() {
   const [warnings, setWarnings] = useState([]);
   const [ecbStatus, setEcbStatus] = useState(null); // null | "loading" | "ok" | "error"
   const [activeTab, setActiveTab] = useState("results");
+  const [customTranches, setCustomTranches] = useState([
+    { id: 1, label: "Tranche A", amount: "", sequence: [""] },
+    { id: 2, label: "Tranche B", amount: "", sequence: [""] },
+    { id: 3, label: "Tranche C", amount: "", sequence: [""] },
+  ]);
+  const [customResult, setCustomResult] = useState(null);
 
   const startDate = new Date();
 
@@ -718,6 +888,7 @@ export default function FestgeldOptimizer() {
   const css = `
     @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { overflow-y: scroll; }
     body { background: #060d1f; }
     :root {
       --bg: #060d1f; --surface: #0f172a; --surface2: #1e293b;
@@ -725,14 +896,14 @@ export default function FestgeldOptimizer() {
       --green: #22c55e; --red: #ef4444; --gold: #f59e0b;
       --text: #f1f5f9; --muted: #64748b; --subtext: #94a3b8;
     }
-    .app { background: var(--bg); min-height: 100vh; color: var(--text); font-family: 'DM Sans', sans-serif; padding: 0; }
-    .header { background: linear-gradient(135deg, #0f1729 0%, #0a1020 100%); border-bottom: 1px solid var(--border); padding: 20px 24px; position: sticky; top: 0; z-index: 50; }
-    .header-inner { max-width: 1000px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between; }
+    .app { background: var(--bg); min-height: 100vh; min-width: 360px; color: var(--text); font-family: 'DM Sans', sans-serif; padding: 0; }
+    .header { background: linear-gradient(135deg, #0f1729 0%, #0a1020 100%); border-bottom: 1px solid var(--border); padding: 20px 24px; position: sticky; top: 0; z-index: 50; min-width: 360px; }
+    .header-inner { max-width: 1000px; width: min(1000px, calc(100vw - 32px)); margin: 0 auto; display: flex; align-items: center; justify-content: space-between; }
     .logo { display: flex; align-items: center; gap: 10px; }
     .logo-icon { width: 36px; height: 36px; background: linear-gradient(135deg, #3b82f6, #818cf8); border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 18px; }
     .logo-text { font-family: 'Space Grotesk', sans-serif; font-size: 18px; font-weight: 700; letter-spacing: -0.5px; }
     .logo-sub { font-size: 11px; color: var(--muted); }
-    .container { max-width: 1000px; margin: 0 auto; padding: 20px 16px 60px; }
+    .container { max-width: 1000px; width: min(1000px, calc(100vw - 32px)); margin: 0 auto; padding: 20px 16px 60px; }
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px; margin-bottom: 16px; }
     .card-title { font-family: 'Space Grotesk', sans-serif; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin-bottom: 16px; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -845,7 +1016,7 @@ export default function FestgeldOptimizer() {
                 <label>Anlagedauer: <strong style={{ color: "#f1f5f9" }}>{years} Jahre</strong></label>
                 <div className="range-row">
                   <input type="range" className="slider" min={3} max={15} value={years}
-                    onChange={e => { setYears(Number(e.target.value)); setResults(null); }} style={{ flex: 1 }} />
+                    onChange={e => { setYears(Number(e.target.value)); }} style={{ flex: 1 }} />
                   <span className="range-val">{years}J</span>
                 </div>
               </div>
@@ -870,7 +1041,7 @@ export default function FestgeldOptimizer() {
                 <label>Inflation p.a.: <strong style={{ color: "#f1f5f9" }}>{inflation}%</strong></label>
                 <div className="range-row">
                   <input type="range" className="slider" min={0} max={5} step={0.1} value={inflation}
-                    onChange={e => { setInflation(Number(e.target.value)); setResults(null); }} style={{ flex: 1 }} />
+                    onChange={e => { setInflation(Number(e.target.value)); }} style={{ flex: 1 }} />
                   <span className="range-val" style={{ fontSize: 14 }}>{inflation}%</span>
                 </div>
                 <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Realer Ertrag nach Kaufkraftverlust</div>
@@ -909,7 +1080,7 @@ export default function FestgeldOptimizer() {
                       <td>
                         <div className="input-group" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <input className="rate-input" type="number" step="0.01" min="0" max="10"
-                            value={rates[a] ?? ""} onChange={e => { setRates(r => ({ ...r, [a]: parseFloat(e.target.value) || 0 })); setResults(null); }} />
+                            value={rates[a] ?? ""} onChange={e => { setRates(r => ({ ...r, [a]: parseFloat(e.target.value) || 0 })); }} />
                           <span style={{ color: "var(--muted)", fontSize: 13 }}>%</span>
                         </div>
                       </td>
@@ -917,7 +1088,7 @@ export default function FestgeldOptimizer() {
                       <td>
                         <div className="input-group" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <input className="rate-input" type="number" step="0.01" min="0" max="10"
-                            value={rates[b] ?? ""} onChange={e => { setRates(r => ({ ...r, [b]: parseFloat(e.target.value) || 0 })); setResults(null); }} />
+                            value={rates[b] ?? ""} onChange={e => { setRates(r => ({ ...r, [b]: parseFloat(e.target.value) || 0 })); }} />
                           <span style={{ color: "var(--muted)", fontSize: 13 }}>%</span>
                         </div>
                       </td>
@@ -928,7 +1099,7 @@ export default function FestgeldOptimizer() {
                     <td>
                       <div className="input-group" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         <input className="rate-input" type="number" step="0.01" min="0" max="10"
-                          value={rates[10] ?? ""} onChange={e => { setRates(r => ({ ...r, 10: parseFloat(e.target.value) || 0 })); setResults(null); }} />
+                          value={rates[10] ?? ""} onChange={e => { setRates(r => ({ ...r, 10: parseFloat(e.target.value) || 0 })); }} />
                         <span style={{ color: "var(--muted)", fontSize: 13 }}>%</span>
                       </div>
                     </td>
@@ -991,7 +1162,7 @@ export default function FestgeldOptimizer() {
 
               {/* Tabs */}
               <div className="tab-row">
-                {[["results", "📊 Vergleich"], ["chart", "📈 Grafik"], ["alloc", "🗂️ Stückelung"], ["breakeven", "⚖️ Break-Evens"], ["erklaerung", "📖 Erläuterungen"]].map(([id, label]) => (
+                {[["results", "📊 Vergleich"], ["chart", "📈 Grafik"], ["alloc", "🗂️ Stückelung"], ["breakeven", "⚖️ Break-Evens"], ["custom", "🔧 Eigene Stückelung"], ["erklaerung", "📖 Erläuterungen"]].map(([id, label]) => (
                   <button key={id} className={`tab ${activeTab === id ? "active" : ""}`} onClick={() => setActiveTab(id)}>{label}</button>
                 ))}
               </div>
@@ -1090,11 +1261,11 @@ export default function FestgeldOptimizer() {
                   {/* Legende */}
                   <div style={{ display: "flex", gap: 16, marginBottom: 20, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, background: "rgba(34,197,94,0.08)", border: "1px solid rgba(34,197,94,0.2)", borderRadius: 8, padding: "6px 12px" }}>
-                      <span style={{ fontSize: 16 }}>✅</span>
+                      <span style={{ fontSize: 18, color: "#22c55e", fontWeight: 900, lineHeight: 1 }}>▲</span>
                       <span style={{ fontSize: 12, color: "#94a3b8" }}>Längere Laufzeit ist <strong style={{ color: "#22c55e" }}>besser</strong> – grüner Balken zeigt Vorteil</span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, background: "rgba(59,130,246,0.08)", border: "1px solid rgba(59,130,246,0.2)", borderRadius: 8, padding: "6px 12px" }}>
-                      <span style={{ fontSize: 16 }}>ℹ️</span>
+                      <span style={{ fontSize: 18, color: "#fb923c", fontWeight: 900, lineHeight: 1 }}>▼</span>
                       <span style={{ fontSize: 12, color: "#94a3b8" }}>Kürzere Laufzeit ist <strong style={{ color: "#60a5fa" }}>besser</strong> – blauer Balken zeigt Vorteil</span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, background: "rgba(30,41,59,0.5)", border: "1px solid #1e2d45", borderRadius: 8, padding: "6px 12px" }}>
@@ -1142,7 +1313,7 @@ export default function FestgeldOptimizer() {
                       }}>
                         {/* Header */}
                         <div style={{ display: "flex", alignItems: "flex-start", gap: 12, marginBottom: 10 }}>
-                          <span style={{ fontSize: 22, lineHeight: 1 }}>{isLongerBetter ? "✅" : "ℹ️"}</span>
+                          <span style={{ fontSize: 20, lineHeight: 1, color: isLongerBetter ? "#22c55e" : "#fb923c", fontWeight: 900 }}>{isLongerBetter ? "▲" : "▼"}</span>
                           <div style={{ flex: 1 }}>
                             <div style={{ fontSize: 15, fontWeight: 600, color: "#f1f5f9", marginBottom: 2 }}>
                               {be.dur}J-Festgeld vs. {be.shorter}J-Rollen
@@ -1198,6 +1369,221 @@ export default function FestgeldOptimizer() {
                 </div>
               )}
 
+              {/* Tab: Eigene Stückelung */}
+              {activeTab === "custom" && (() => {
+                const ratesForCalc = {};
+                for (const k in rates) ratesForCalc[k] = (rates[k] || 0) / 100;
+                const tf = taxFreeMode === "exhausted" ? 0 : (taxFree || 0);
+
+                const updateTranche = (id, field, value) => {
+                  setCustomTranches(prev => prev.map(t => t.id === id ? { ...t, [field]: value } : t));
+                  setCustomResult(null);
+                };
+
+                const updateSeqStep = (id, idx, value) => {
+                  setCustomTranches(prev => prev.map(t => {
+                    if (t.id !== id) return t;
+                    const seq = [...t.sequence];
+                    seq[idx] = value;
+                    return { ...t, sequence: seq };
+                  }));
+                  setCustomResult(null);
+                };
+
+                const addSeqStep = (id) => {
+                  setCustomTranches(prev => prev.map(t =>
+                    t.id === id ? { ...t, sequence: [...t.sequence, ""] } : t
+                  ));
+                };
+
+                const removeSeqStep = (id, idx) => {
+                  setCustomTranches(prev => prev.map(t => {
+                    if (t.id !== id) return t;
+                    const seq = t.sequence.filter((_, i) => i !== idx);
+                    return { ...t, sequence: seq.length ? seq : [""] };
+                  }));
+                  setCustomResult(null);
+                };
+
+                const addTranche = () => {
+                  const nextId = Math.max(...customTranches.map(t => t.id)) + 1;
+                  const labels = ["A","B","C","D","E","F"];
+                  setCustomTranches(prev => [...prev, { id: nextId, label: `Tranche ${labels[prev.length] || nextId}`, amount: "", sequence: [""] }]);
+                };
+
+                const removeTranche = (id) => {
+                  if (customTranches.length <= 1) return;
+                  setCustomTranches(prev => prev.filter(t => t.id !== id));
+                  setCustomResult(null);
+                };
+
+                const runCustom = () => {
+                  const parsed = customTranches.map(t => ({
+                    ...t,
+                    amount: parseFloat(t.amount) || 0,
+                    sequence: t.sequence.map(s => parseInt(s)).filter(s => s > 0),
+                  })).filter(t => t.amount > 0 && t.sequence.length > 0);
+                  if (!parsed.length) return;
+                  const res = calcCustomStrategy(parsed, ratesForCalc, years, tf);
+                  setCustomResult(res);
+                };
+
+                const resetCustom = () => {
+                  const share = Math.round(capital / 3);
+                  setCustomTranches([
+                    { id: 1, label: "Tranche A", amount: String(share), sequence: ["1", "3", "2"] },
+                    { id: 2, label: "Tranche B", amount: String(share), sequence: ["2", "1", "3"] },
+                    { id: 3, label: "Tranche C", amount: String(capital - share * 2), sequence: ["3", "3"] },
+                  ]);
+                  setCustomResult(null);
+                };
+
+                // Compute maturities for display
+                const getMaturities = (sequence) => {
+                  const mats = [];
+                  let t = 0;
+                  for (const s of sequence) {
+                    const d = parseInt(s);
+                    if (d > 0) { t += d; if (t <= years) mats.push(t); }
+                  }
+                  return mats;
+                };
+
+                const totalCustomCapital = customTranches.reduce((s, t) => s + (parseFloat(t.amount) || 0), 0);
+                const capitalDiff = totalCustomCapital - capital;
+
+                return (
+                  <div className="card">
+                    <div className="card-title">🔧 Eigene Stückelung</div>
+
+                    <div className="info-box" style={{ marginBottom: 16 }}>
+                      <strong>So funktioniert es:</strong> Geben Sie für jede Tranche einen Betrag und eine Laufzeit-Sequenz ein. Z.B. Sequenz <strong>1 → 3 → 2</strong> bedeutet: erst 1 Jahr, dann 3 Jahre, dann 2 Jahre anlegen. Die Gesamtlaufzeit muss nicht Ihrer Anlagedauer entsprechen – übrig bleibende Jahre werden mit dem letzten verfügbaren Zinssatz aufgefüllt.
+                    </div>
+
+                    {/* Kapital-Hinweis */}
+                    {Math.abs(capitalDiff) > 1 && (
+                      <div className="warning" style={{ marginBottom: 12 }}>
+                        {capitalDiff > 0
+                          ? `⚠️ Summe der Tranchen (${fmtInt(totalCustomCapital)} €) ist ${fmtInt(capitalDiff)} € höher als Ihre Anlagesumme (${fmtInt(capital)} €).`
+                          : `⚠️ Summe der Tranchen (${fmtInt(totalCustomCapital)} €) ist ${fmtInt(Math.abs(capitalDiff))} € niedriger als Ihre Anlagesumme (${fmtInt(capital)} €).`
+                        }
+                      </div>
+                    )}
+
+                    {/* Tranchen */}
+                    {customTranches.map((tranche, ti) => {
+                      const mats = getMaturities(tranche.sequence);
+                      const seqSum = tranche.sequence.reduce((s, v) => s + (parseInt(v) || 0), 0);
+                      return (
+                        <div key={tranche.id} style={{ background: "rgba(15,23,42,0.6)", border: "1px solid #1e2d45", borderRadius: 12, padding: "16px", marginBottom: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
+                            <div style={{ width: 32, height: 32, background: ["#60a5fa","#a78bfa","#f472b6","#fb923c","#4ade80","#fbbf24"][ti % 6] + "30", border: `1px solid ${["#60a5fa","#a78bfa","#f472b6","#fb923c","#4ade80","#fbbf24"][ti % 6]}`, borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 700, color: ["#60a5fa","#a78bfa","#f472b6","#fb923c","#4ade80","#fbbf24"][ti % 6], flexShrink: 0 }}>
+                              {["A","B","C","D","E","F"][ti] || ti+1}
+                            </div>
+                            <input
+                              style={{ background: "transparent", border: "none", borderBottom: "1px solid #334155", color: "#f1f5f9", fontSize: 13, fontWeight: 600, width: 100, outline: "none", padding: "2px 0" }}
+                              value={tranche.label}
+                              onChange={e => updateTranche(tranche.id, "label", e.target.value)}
+                            />
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <input className="rate-input" type="number" min="0" placeholder="Betrag"
+                                value={tranche.amount}
+                                onChange={e => updateTranche(tranche.id, "amount", e.target.value)}
+                                style={{ width: 110 }}
+                              />
+                              <span style={{ color: "var(--muted)", fontSize: 13 }}>€</span>
+                            </div>
+                            {customTranches.length > 1 && (
+                              <button onClick={() => removeTranche(tranche.id)} style={{ marginLeft: "auto", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.3)", borderRadius: 6, color: "#f87171", cursor: "pointer", padding: "4px 8px", fontSize: 12 }}>✕ Entfernen</button>
+                            )}
+                          </div>
+
+                          {/* Sequenz-Editor */}
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 12, color: "var(--muted)", minWidth: 60 }}>Sequenz:</span>
+                            {tranche.sequence.map((step, si) => (
+                              <div key={si} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                                {si > 0 && <span style={{ color: "#475569", fontSize: 16 }}>→</span>}
+                                <div style={{ position: "relative" }}>
+                                  <input className="rate-input" type="number" min="1" max="15" placeholder="J"
+                                    value={step}
+                                    onChange={e => updateSeqStep(tranche.id, si, e.target.value)}
+                                    style={{ width: 56, textAlign: "center" }}
+                                  />
+                                  <span style={{ position: "absolute", right: -2, top: -8, fontSize: 9, color: "var(--muted)" }}>J</span>
+                                </div>
+                                {tranche.sequence.length > 1 && (
+                                  <button onClick={() => removeSeqStep(tranche.id, si)} style={{ background: "none", border: "none", color: "#475569", cursor: "pointer", fontSize: 12, padding: "0 2px" }}>✕</button>
+                                )}
+                              </div>
+                            ))}
+                            <button onClick={() => addSeqStep(tranche.id)} style={{ background: "rgba(59,130,246,0.1)", border: "1px solid rgba(59,130,246,0.3)", borderRadius: 6, color: "#60a5fa", cursor: "pointer", padding: "4px 10px", fontSize: 12 }}>+ Schritt</button>
+                          </div>
+
+                          {/* Vorschau */}
+                          <div style={{ marginTop: 10, fontSize: 12, color: "var(--muted)", display: "flex", gap: 16, flexWrap: "wrap" }}>
+                            <span>Gesamtlaufzeit in Sequenz: <strong style={{ color: seqSum >= years ? "#22c55e" : "#f59e0b" }}>{seqSum} Jahre</strong></span>
+                            {mats.length > 0 && <span>Auszahlungen in Jahr: <strong style={{ color: "#60a5fa" }}>{mats.join(", ")}</strong></span>}
+                            {tranche.amount && <span>Zinssätze: {tranche.sequence.map((s,si) => { const d=parseInt(s); return d>0 ? `${d}J@${(lookupRate(ratesForCalc,d)*100).toFixed(2)}%` : null; }).filter(Boolean).join(" → ")}</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+                      <button className="btn btn-secondary" style={{ fontSize: 12, padding: "8px 14px" }} onClick={addTranche}>+ Tranche hinzufügen</button>
+                      <button className="btn btn-secondary" style={{ fontSize: 12, padding: "8px 14px" }} onClick={resetCustom}>📋 Beispiel laden (1→3→2 / 2→1→3 / 3→3)</button>
+                    </div>
+
+                    <button className="btn btn-primary" style={{ width: "100%", justifyContent: "center" }} onClick={runCustom}>
+                      🔍 Eigene Stückelung berechnen
+                    </button>
+
+                    {/* Ergebnis */}
+                    {customResult && (
+                      <div style={{ marginTop: 20 }}>
+                        <div style={{ background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.3)", borderRadius: 12, padding: "16px 20px", marginBottom: 16 }}>
+                          <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: 1, color: "#fbbf24", marginBottom: 6 }}>Ergebnis Ihrer Stückelung</div>
+                          <div style={{ fontSize: 32, fontWeight: 700, fontFamily: "'Space Grotesk',sans-serif", color: "#fbbf24" }}>{fmtInt(customResult.endValue)} €</div>
+                          <div style={{ fontSize: 14, color: "#94a3b8", marginTop: 4 }}>
+                            +{fmtInt(customResult.profit)} € Gewinn · {customResult.returnPct.toFixed(2)}% Rendite
+                          </div>
+                          {results && (
+                            <div style={{ marginTop: 10, fontSize: 13, color: "#94a3b8" }}>
+                              Vergleich mit bestem Algorithmus-Ergebnis ({results.best.name}):
+                              {" "}<strong style={{ color: customResult.endValue >= results.best.endValue ? "#22c55e" : "#f87171" }}>
+                                {customResult.endValue >= results.best.endValue
+                                  ? `+${fmtInt(customResult.endValue - results.best.endValue)} € besser`
+                                  : `-${fmtInt(results.best.endValue - customResult.endValue)} € schlechter`}
+                              </strong>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Auszahlungskalender */}
+                        <div style={{ marginBottom: 12 }}>
+                          <div style={{ fontSize: 13, fontWeight: 600, color: "#94a3b8", marginBottom: 10, textTransform: "uppercase", letterSpacing: 0.5 }}>Auszahlungskalender</div>
+                          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))", gap: 8 }}>
+                            {Array.from({ length: years }, (_, i) => i + 1).map(yr => {
+                              const maturingTranches = customTranches.filter(t => getMaturities(t.sequence).includes(yr));
+                              return (
+                                <div key={yr} style={{ background: maturingTranches.length > 0 ? "rgba(34,197,94,0.08)" : "rgba(30,41,59,0.4)", border: `1px solid ${maturingTranches.length > 0 ? "rgba(34,197,94,0.25)" : "#1e2d45"}`, borderRadius: 8, padding: "10px 12px" }}>
+                                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Jahr {yr}</div>
+                                  {maturingTranches.length > 0
+                                    ? maturingTranches.map(t => <div key={t.id} style={{ fontSize: 12, color: "#22c55e", fontWeight: 600 }}>✓ {t.label}</div>)
+                                    : <div style={{ fontSize: 12, color: "#334155" }}>– keine Fälligkeit</div>
+                                  }
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Tab: Erläuterungen */}
               {activeTab === "erklaerung" && <ErklaerungTab years={years} />}
               <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
@@ -1214,19 +1600,25 @@ export default function FestgeldOptimizer() {
             </div>
           )}
 
-          {/* Welcome wenn noch keine Berechnung */}
+          {/* Welcome wenn noch keine Berechnung – gleiche Breite wie Ergebnisse */}
           {!results && !loading && (
-            <div className="card" style={{ textAlign: "center", padding: "40px 24px" }}>
-              <div style={{ fontSize: 48, marginBottom: 16 }}>📊</div>
-              <div style={{ fontSize: 20, fontWeight: 700, marginBottom: 8, fontFamily: "'Space Grotesk',sans-serif" }}>
-                Finden Sie Ihre optimale Festgeldstrategie
+            <div style={{ width: "100%" }}>
+              {/* Unsichtbarer Spacer der die volle Container-Breite erzwingt */}
+              <div style={{ width: "100%", height: 0, overflow: "hidden" }}>
+                <div style={{ width: "100%", minWidth: 700 }} />
               </div>
-              <div style={{ color: "var(--muted)", fontSize: 14, lineHeight: 1.7, maxWidth: 440, margin: "0 auto 24px" }}>
-                Geben Sie Ihre Anlagesumme und die aktuellen Zinsen ein. Die App vergleicht automatisch alle Strategien und empfiehlt die beste.
+              <div className="card" style={{ textAlign: "center", padding: "40px 24px", width: "100%" }}>
+                <div style={{ fontSize: 48, marginBottom: 16 }}>📊</div>
+                <div style={{ fontSize: 20, fontWeight: 700, marginBottom: 8, fontFamily: "'Space Grotesk',sans-serif" }}>
+                  Finden Sie Ihre optimale Festgeldstrategie
+                </div>
+                <div style={{ color: "var(--muted)", fontSize: 14, lineHeight: 1.7, maxWidth: 440, margin: "0 auto 24px" }}>
+                  Geben Sie Ihre Anlagesumme und die aktuellen Zinsen ein. Die App vergleicht automatisch alle Strategien und empfiehlt die beste.
+                </div>
+                <button className="btn btn-primary" onClick={() => { fillExample(); setTimeout(calculate, 50); }}>
+                  🚀 Demo starten (60.000€, 6 Jahre)
+                </button>
               </div>
-              <button className="btn btn-primary" onClick={() => { fillExample(); setTimeout(calculate, 50); }}>
-                🚀 Demo starten (60.000€, 6 Jahre)
-              </button>
             </div>
           )}
         </div>
