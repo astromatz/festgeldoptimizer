@@ -6,6 +6,18 @@
 
 ---
 
+## 📸 Impressionen
+
+| Startseite | Ergebnisse |
+|:---:|:---:|
+| ![Startseite](pics/start.jpg) | ![Ergebnisse](pics/compare.jpg) |
+
+| Graph | Hilfestellung |
+|:---:|:---:|
+| ![Graph](pics/graph.jpg) | ![Hilfestellung](pics/help.jpg) |
+
+
+
 ## Features
 
 - **5 Strategien im Vergleich** – 1J-Rollen, Treppenstrategie (1-2-3J, 2-4-6J), Gesamtlaufzeit-Festgeld und dynamisches Optimum
