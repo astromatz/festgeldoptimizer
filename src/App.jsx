@@ -533,50 +533,6 @@ function LineChart({ strategies, years, capital }) {
 
 const DEFAULT_RATES = { 1: 2.37, 2: 2.45, 3: 2.60, 4: 2.75, 5: 2.85, 6: 2.85, 10: 2.90 };
 
-// EZB MIR-Statistik: Monatliche Ø-Zinssätze für Festgeldeinlagen privater Haushalte in Deutschland
-// Quelle: EZB MFI Interest Rate Statistics (MIR), data.ecb.europa.eu
-// Laufzeit-Mapping: F=bis 1J, G=1-2J, H=2J+  (Neugeschäft, Haushalte, DE)
-// Diese Werte werden per EZB-API geladen; als Fallback dienen die unten stehenden Werte.
-const ECB_FALLBACK_RATES = { 1: 1.85, 2: 1.95, 3: 2.10, 4: 2.20, 5: 2.25, 6: 2.25, 10: 2.30 };
-const ECB_FALLBACK_DATE = "Jan 2025";
-
-// EZB MIR-Serien für Deutschland, Haushalte, Neugeschäft, Einlagen mit Laufzeit
-// MIR.M.DE.B.L22.F.R.A.2250.EUR.N = bis 1 Jahr
-// MIR.M.DE.B.L22.G.R.A.2250.EUR.N = 1-2 Jahre  
-// MIR.M.DE.B.L22.H.R.A.2250.EUR.N = über 2 Jahre
-const ECB_SERIES = {
-  "F": "MIR.M.DE.B.L22.F.R.A.2250.EUR.N",
-  "G": "MIR.M.DE.B.L22.G.R.A.2250.EUR.N",
-  "H": "MIR.M.DE.B.L22.H.R.A.2250.EUR.N",
-};
-
-async function fetchECBRates() {
-  // CORS-Proxy nötig da ECB keine CORS-Header setzt
-  const PROXY = "https://corsproxy.io/?";
-  const BASE = "https://data-api.ecb.europa.eu/service/data/MIR/";
-  const params = "?format=jsondata&lastNObservations=1";
-
-  const results = {};
-  const fetches = Object.entries(ECB_SERIES).map(async ([key, series]) => {
-    try {
-      const url = `${PROXY}${encodeURIComponent(BASE + series + params)}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      const obs = json?.dataSets?.[0]?.series?.["0:0:0:0:0:0:0:0:0:0:0"]?.observations;
-      if (obs) {
-        const vals = Object.values(obs);
-        const lastVal = vals[vals.length - 1]?.[0];
-        if (lastVal != null) results[key] = parseFloat(lastVal.toFixed(2));
-      }
-    } catch (e) {
-      console.warn("ECB fetch failed for", key, e.message);
-    }
-  });
-  await Promise.all(fetches);
-  return results;
-}
-
 const fmt = (n) => new Intl.NumberFormat("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n);
 const fmtInt = (n) => new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 }).format(Math.round(n));
 
@@ -765,7 +721,6 @@ export default function FestgeldOptimizer() {
   const [results, setResults] = useState(null);
   const [loading, setLoading] = useState(false);
   const [warnings, setWarnings] = useState([]);
-  const [ecbStatus, setEcbStatus] = useState(null); // null | "loading" | "ok" | "error"
   const [activeTab, setActiveTab] = useState("results");
   const [customTranches, setCustomTranches] = useState([
     { id: 1, label: "Tranche A", amount: "", sequence: [""] },
@@ -827,36 +782,6 @@ export default function FestgeldOptimizer() {
     setResults(null);
   };
 
-  const updateRates = async () => {
-    setEcbStatus("loading");
-    try {
-      const ecb = await fetchECBRates();
-      // EZB liefert nur 3 Laufzeitbänder: F (≤1J), G (1-2J), H (>2J)
-      // Wir interpolieren daraus 6 Stufen
-      const r1 = ecb["F"] ?? ECB_FALLBACK_RATES[1];
-      const r2 = ecb["G"] ?? ECB_FALLBACK_RATES[2];
-      const r3plus = ecb["H"] ?? ECB_FALLBACK_RATES[3];
-      if (!ecb["F"] && !ecb["G"] && !ecb["H"]) throw new Error("Keine Daten");
-      const newRates = {
-        1: r1,
-        2: r2,
-        3: parseFloat((r3plus).toFixed(2)),
-        4: parseFloat((r3plus + 0.05).toFixed(2)),
-        5: parseFloat((r3plus + 0.10).toFixed(2)),
-        6: parseFloat((r3plus + 0.10).toFixed(2)),
-        10: parseFloat((r3plus + 0.15).toFixed(2)),
-      };
-      setRates(newRates);
-      setResults(null);
-      setEcbStatus("ok");
-    } catch (e) {
-      // Fallback: EZB-Werte aus Fallback
-      setRates({ ...ECB_FALLBACK_RATES });
-      setResults(null);
-      setEcbStatus("error");
-    }
-  };
-
   const exportCSV = () => {
     if (!results) return;
     const deDecimal = (n) => String(n).replace(".", ",");
@@ -886,7 +811,6 @@ export default function FestgeldOptimizer() {
 
   // ---- STYLES ----
   const css = `
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html { overflow-y: scroll; }
     body { background: #060d1f; }
@@ -1050,24 +974,7 @@ export default function FestgeldOptimizer() {
 
             {/* Zinstabelle */}
             <div>
-              <label style={{ marginBottom: 10, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                <span>Zinssätze (p.a.)</span>
-                <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                  <button className="scenario-btn" onClick={updateRates} disabled={ecbStatus === "loading"}
-                    style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    {ecbStatus === "loading" ? "⏳ Lädt…" : "🏦 Ø Marktdurchschnitt laden (EZB)"}
-                  </button>
-                  {ecbStatus === "ok" && (
-                    <span style={{ fontSize: 11, color: "#22c55e" }}>✅ EZB-Daten geladen · <a href="https://data.ecb.europa.eu/data/datasets/MIR" target="_blank" rel="noopener" style={{ color: "#60a5fa" }}>Quelle: EZB MIR</a></span>
-                  )}
-                  {ecbStatus === "error" && (
-                    <span style={{ fontSize: 11, color: "#f59e0b" }}>⚠️ EZB nicht erreichbar – Fallback-Werte geladen · <a href="https://data.ecb.europa.eu" target="_blank" rel="noopener" style={{ color: "#60a5fa" }}>EZB-Portal</a></span>
-                  )}
-                  {ecbStatus === null && (
-                    <span style={{ fontSize: 10, color: "var(--muted)" }}>Monatliche Ø-Zinsen dt. Banken laut EZB-Statistik (MIR)</span>
-                  )}
-                </div>
-              </label>
+              <label style={{ marginBottom: 10 }}>Zinssätze (p.a.)</label>
               <table className="rate-table">
                 <thead><tr>
                   <th>Laufzeit</th><th>Zins p.a.</th>

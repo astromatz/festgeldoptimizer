@@ -26,7 +26,6 @@
 - **Korrekte Steuerberechnung** – Abgeltungsteuer 26,375% mit individuellem Sparerpauschbetrag, Freibetrag wird jahresübergreifend verfolgt
 - **Inflationsbereinigung** – realer Ertrag nach Kaufkraftverlust
 - **Break-Even-Analyse** – zeigt für jede Laufzeit ob sich die längere Bindung lohnt, mit Handlungsempfehlung
-- **EZB-Marktdurchschnitt** – lädt aktuelle Ø-Zinssätze deutscher Banken direkt von der EZB MIR-Statistik (live API)
 - **Interaktiver SVG-Chart** – Vermögensentwicklung aller Strategien mit Hover-Tooltip, keine externen Abhängigkeiten
 - **CSV-Export** – alle Ergebnisse als Excel-kompatible CSV-Datei
 
@@ -110,20 +109,11 @@ Die App ist bewusst als Single-File-Komponente gehalten und hat **keine externen
 
 ---
 
-## EZB-Datenquelle
+## Datenschutz
 
-Beim Klick auf „Ø Marktdurchschnitt laden" werden aktuelle Daten von der offiziellen EZB MIR-Statistik geladen:
-
-```
-https://data-api.ecb.europa.eu/service/data/MIR/
-MIR.M.DE.B.L22.[F|G|H].R.A.2250.EUR.N
-```
-
-- `F` = Laufzeit bis 1 Jahr
-- `G` = Laufzeit 1–2 Jahre  
-- `H` = Laufzeit über 2 Jahre
-
-Bei Nicht-Erreichbarkeit greift ein Fallback auf zuletzt bekannte Werte.
+- Alle Berechnungen laufen im Browser. Eingaben bleiben im `localStorage` des Geräts.
+- Die App verbindet sich nur mit Vercel, wo sie gehostet ist. Vercel sieht dabei wie jeder Hoster die IP-Adresse.
+- Die Schriften liegen im Repo und werden nicht bei Google geladen.
 
 ---
 
@@ -139,3 +129,5 @@ Bei Nicht-Erreichbarkeit greift ein Fallback auf zuletzt bekannte Werte.
 ## Lizenz
 
 MIT
+
+Mitgelieferte Schriften: DM Sans und Space Grotesk, jeweils SIL Open Font License 1.1 (siehe `public/fonts/LICENSE-DM-Sans.txt` und `public/fonts/LICENSE-Space-Grotesk.txt`).
